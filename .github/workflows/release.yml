@@ -49,4 +49,3 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run build-listing.yml --ref main
-            ${{ env.packagePath }}/package.json

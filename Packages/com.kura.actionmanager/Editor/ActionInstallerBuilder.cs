@@ -76,22 +76,25 @@ namespace Kura.ActionInstaller
             if (EditorApplication.isPlaying) throw new InvalidOperationException("请退出播放模式后安装或更新。");
             var old = avatar.transform.Find("KuraActions_" + p.parameterPrefix);
             string oldName = old == null ? null : old.name;
-            Undo.IncrementCurrentGroup();
+            string previousFolder = ActionGeneratedStorage.InstallationFolder(old == null ? null : old.gameObject);
+            // An update replaces disk assets after Save; do not offer an Undo operation whose
+            // restored object would reference resources already reclaimed by the cleanup.
+            bool allowUndo = old == null;
+            if (allowUndo) Undo.IncrementCurrentGroup();
             int undoGroup = Undo.GetCurrentGroup();
-            Undo.SetCurrentGroupName(old == null ? "安装动作管理器" : "更新动作管理器");
+            if (allowUndo) Undo.SetCurrentGroupName("安装动作管理器");
             var b = new ActionInstallerBuilder { profile = p, entries = p.groups.SelectMany(g => g.actions).ToList(), prefix = p.parameterPrefix };
             b.syncActions = p.groups.SelectMany(g => g.actions.Select(e => g.allowSync && e.importedSyncId >= 0)).ToList();
             string output = KuraPaths.Ensure("Generated");
             b.folder = AssetDatabase.GenerateUniqueAssetPath(output + "/" + p.parameterPrefix + "_" + Guid.NewGuid().ToString("N").Substring(0, 8));
             AssetDatabase.CreateFolder(output, System.IO.Path.GetFileName(b.folder));
             b.root = new GameObject("KuraActions_" + p.parameterPrefix);
-            Undo.RegisterCreatedObjectUndo(b.root, "安装动作菜单");
+            if (allowUndo) Undo.RegisterCreatedObjectUndo(b.root, "安装动作菜单");
             b.root.transform.SetParent(avatar.transform, false);
             try
             {
                 if (old != null)
                 {
-                    Undo.RecordObject(old.gameObject, "暂存旧动作安装");
                     old.name = oldName + "_Previous_" + Guid.NewGuid().ToString("N").Substring(0, 8);
                     b.root.transform.localPosition = old.localPosition;
                     b.root.transform.localRotation = old.localRotation;
@@ -123,16 +126,19 @@ namespace Kura.ActionInstaller
                     foreach (var asset in AssetDatabase.LoadAllAssetsAtPath(AssetDatabase.GUIDToAssetPath(guid)))
                         if (asset != null) EditorUtility.SetDirty(asset);
                 AssetDatabase.SaveAssets();
+                ActionGeneratedStorage.Register(b.folder, previousFolder, p.parameterPrefix);
                 // Commit only after all generation and asset writes succeed.
-                if (old != null) Undo.DestroyObjectImmediate(old.gameObject);
-                Undo.CollapseUndoOperations(undoGroup);
+                if (old != null) Object.DestroyImmediate(old.gameObject);
+                if (allowUndo) Undo.CollapseUndoOperations(undoGroup);
                 UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(avatar.scene);
                 Selection.activeGameObject = b.root;
+                ActionGeneratedStorage.RequestCleanup();
                 return b.root;
             }
             catch
             {
-                Undo.DestroyObjectImmediate(b.root);
+                if (allowUndo) Undo.DestroyObjectImmediate(b.root);
+                else Object.DestroyImmediate(b.root);
                 if (old != null) old.name = oldName;
                 // Only this installation's newly created output folder is rolled back.
                 AssetDatabase.DeleteAsset(b.folder);

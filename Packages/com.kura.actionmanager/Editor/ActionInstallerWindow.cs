@@ -254,7 +254,7 @@ namespace Kura.ActionInstaller
                 EditorGUILayout.Space(12);
                 EditorGUILayout.LabelField("by：王冠Kura");
                 EditorGUILayout.LabelField("问题反馈群：993713826");
-                EditorGUILayout.LabelField("版本：v1.0.0");
+                EditorGUILayout.LabelField("版本：v1.0.4");
             }
             if (page == 0)
             {
@@ -318,7 +318,7 @@ namespace Kura.ActionInstaller
             string error = ActionInstallerBuilder.Validate(profile, avatar, heightRoot);
             bool updating = avatar != null && avatar.transform.Find("KuraActions_" + profile.parameterPrefix) != null;
             if (error != null) EditorGUILayout.HelpBox(error, MessageType.Warning);
-            else if (updating) EditorGUILayout.HelpBox("已找到现有安装，可直接更新。按当前配置重建，安装内的手动修改不会保留；更新失败保留旧安装，成功后可用撤销恢复。", MessageType.Info);
+            else if (updating) EditorGUILayout.HelpBox("按当前配置覆盖更新。生成失败保留旧安装；保存场景后自动清理没有引用的旧生成包，并复用原输出目录。其他角色或预制体仍在使用的资源会保留。覆盖更新不支持撤销，配置和原始动作不会删除。", MessageType.Info);
             using (new EditorGUI.DisabledScope(error != null))
             {
                 if (GUILayout.Button(updating ? "更新并覆盖现有安装" : "生成并安装到角色", GUILayout.Height(34)))
@@ -327,7 +327,7 @@ namespace Kura.ActionInstaller
                     {
                         ActionThumbnails.Generate(profile, avatar, profile.groups.SelectMany(g => g.actions), true);
                         ActionInstallerBuilder.Install(profile, avatar, heightRoot);
-                        message = updating ? "更新完成。可通过 Unity 撤销恢复旧安装。请保存场景。" : "安装完成。生成物件已选中；可通过 Unity 撤销移除本次安装。请保存场景。";
+                        message = updating ? "更新完成，请保存场景以完成旧生成包清理。仍被其他物件引用的包会保留。" : "安装完成。生成物件已选中；可通过 Unity 撤销移除本次安装。请保存场景。";
                     }
                     catch (Exception e) { Debug.LogException(e); message = "安装失败：" + e.Message; }
                 }
