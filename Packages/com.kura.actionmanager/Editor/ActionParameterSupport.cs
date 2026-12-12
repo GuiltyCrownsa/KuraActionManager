@@ -33,10 +33,13 @@ namespace Kura.ActionInstaller
             }
             // Explicit transitions avoid capturing the disabled value again when
             // switching directly between two actions or entering a loop segment.
-            var enter = idle.AddTransition(capture); enter.hasExitTime = false; enter.duration = 0;
-            enter.AddCondition(AnimatorConditionMode.Greater, 0, P("Active"));
+            for (int bank = 0; bank < Banks; bank++)
+            {
+                var enter = idle.AddTransition(capture); enter.hasExitTime = false; enter.duration = 0;
+                enter.AddCondition(AnimatorConditionMode.Greater, 0, Active(bank));
+            }
             var start = capture.AddTransition(active); start.hasExitTime = false; start.duration = 0; start.AddCondition(AnimatorConditionMode.Greater, -1, P("Active"));
-            var stop = active.AddTransition(restore); stop.hasExitTime = false; stop.duration = 0; Eq(stop, P("Active"), 0);
+            var stop = active.AddTransition(restore); stop.hasExitTime = false; stop.duration = 0; MatchActive(stop, 0);
             var finish = restore.AddTransition(idle); finish.hasExitTime = false; finish.duration = 0; finish.AddCondition(AnimatorConditionMode.Greater, -1, P("Active"));
         }
     }

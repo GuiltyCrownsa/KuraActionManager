@@ -72,6 +72,7 @@ namespace Kura.ActionInstaller
                 case 1: return text + number;
                 case 2: return number + text;
                 case 3: return clip.name + "_" + number;
+                case 4: return number.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 default: return clip.name;
             }
         }
@@ -79,7 +80,7 @@ namespace Kura.ActionInstaller
         {
             if (target == null || source == null || source.Length == 0) throw new InvalidOperationException("请先选择包含动作的资源文件夹。");
             if (capacity < 1 || capacity > 255) throw new InvalidOperationException("每组动作数量需为 1–255。");
-            if (target.groups.Sum(g => g.actions.Count) + source.Length > 255) throw new InvalidOperationException("当前配置最多容纳 255 个动作，请减少导入数量或新建配置。");
+            if (ActionInstallerBuilder.NetworkBits(target, target.groups.Sum(g => g.actions.Count) + source.Length) > 256) throw new InvalidOperationException("导入后的动作参数超过联网预算。");
             if (first < 0 || string.IsNullOrWhiteSpace(groupLabel) || ((mode == 1 || mode == 2) && string.IsNullOrWhiteSpace(text))) throw new InvalidOperationException("请填写分组名、名称前缀和有效起始编号。");
             if (source.Any(c => c == null || c.legacy)) throw new InvalidOperationException("动作列表包含无效或 Legacy 动画，请重新扫描。");
             var added = new List<ActionGroup>();
@@ -95,6 +96,7 @@ namespace Kura.ActionInstaller
                 added.Add(group);
             }
             Undo.RecordObject(target, "文件夹批量导入动作");
+            if (sync) ActionSyncIds.AssignNew(target, added.SelectMany(group => group.actions).ToArray());
             target.groups.AddRange(added);
             EditorUtility.SetDirty(target); AssetDatabase.SaveAssets();
         }
@@ -111,18 +113,25 @@ namespace Kura.ActionInstaller
             perGroup = EditorGUILayout.IntSlider("每个子菜单动作数", perGroup, 1, 255);
             groupName = EditorGUILayout.TextField("子菜单名称", groupName);
             allowSync = EditorGUILayout.Toggle("新分组允许同步", allowSync);
-            naming = EditorGUILayout.Popup("动作命名方式", naming, new[] { "保留原动作名称", "自定义名称＋数字", "数字＋自定义名称", "原动作名称＋数字" });
+            naming = EditorGUILayout.Popup("动作命名方式", naming, new[] { "保留原动作名称", "自定义名称＋数字", "数字＋自定义名称", "原动作名称＋数字", "仅数字" });
             if (naming == 1 || naming == 2) prefix = EditorGUILayout.TextField("自定义名称", prefix);
             startNumber = EditorGUILayout.IntField("起始数字", startNumber);
-            EditorGUILayout.HelpBox("按下方顺序导入并自动新建分组，满组后继续新建。每组超过 8 个菜单项时，安装时自动分页。名称按输入文字原样拼接。", MessageType.None);
+            EditorGUILayout.HelpBox(naming == 4
+                ? "从起始数字连续编号，跨分组不重置。只改菜单显示名，原文件名和同步 ID 不受影响。"
+                : "按下方顺序导入并自动新建分组，满组后继续新建。每组超过 8 个菜单项时，安装时自动分页。名称按输入文字原样拼接。", MessageType.None);
             EditorGUILayout.LabelField("识别到 " + clips.Length + " 个动作，将新建 " + (clips.Length + perGroup - 1) / perGroup + " 个分组", EditorStyles.boldLabel);
             scroll = EditorGUILayout.BeginScrollView(scroll);
             for (int i = 0; i < clips.Length; i++)
                 EditorGUILayout.LabelField(new GUIContent((i + 1) + ". " + ActionName(clips[i], naming, prefix, (long)startNumber + i)), new GUIContent(clips[i].name, AssetDatabase.GetAssetPath(clips[i])));
             EditorGUILayout.EndScrollView();
             int existing = profile == null ? 0 : profile.groups.Sum(g => g.actions.Count);
-            if (existing + clips.Length > 255) EditorGUILayout.HelpBox("现有 " + existing + " ＋导入 " + clips.Length + " 超过配置上限 255，请新建配置或减少文件夹内动作。", MessageType.Warning);
-            using (new EditorGUI.DisabledScope(profile == null || clips.Length == 0 || existing + clips.Length > 255 || startNumber < 0))
+            int total = existing + clips.Length;
+            int banks = ActionInstallerBuilder.BankCount(total);
+            int extra = banks - ActionInstallerBuilder.BankCount(existing);
+            bool overflow = profile != null && ActionInstallerBuilder.NetworkBits(profile, total) > 256;
+            if (overflow) EditorGUILayout.HelpBox("导入后的动作参数超过联网预算，请减少动作或关闭部分功能。", MessageType.Warning);
+            else if (extra > 0) EditorGUILayout.HelpBox($"导入后 {total} / {banks * ActionInstallerBuilder.BankSize} 个动作，应用时自动增加 {extra} 个联网 Int（+{extra * 8} bit）。已有同步 ID 保留。", MessageType.Info);
+            using (new EditorGUI.DisabledScope(profile == null || clips.Length == 0 || overflow || startNumber < 0))
                 if (GUILayout.Button("按预览顺序导入", GUILayout.Height(32)))
                 {
                     try

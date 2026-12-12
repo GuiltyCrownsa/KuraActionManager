@@ -42,7 +42,7 @@ namespace Kura.ActionInstaller
         }
         public static void Remember(GameObject model, ActionInstallProfile profile)
         {
-            if (model == null || profile == null) return;
+            if (model == null || profile == null || profile.isActionPreset) return;
             string guid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(profile));
             if (string.IsNullOrEmpty(guid)) return;
             session[model] = profile;

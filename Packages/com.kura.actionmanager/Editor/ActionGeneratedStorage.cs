@@ -4,14 +4,12 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using UnityEditor;
-using UnityEditor.SceneManagement;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
 namespace Kura.ActionInstaller
 {
     // Generated data only. Source animations, profiles and thumbnails are never candidates.
-    [InitializeOnLoad]
     internal static class ActionGeneratedStorage
     {
         internal const string Generated = KuraPaths.Root + "/Generated";
@@ -25,6 +23,8 @@ namespace Kura.ActionInstaller
             public string canonicalFolder;
             public string[] previousGuids;
             public string[] files;
+            public bool incremental;
+            public ActionInstallerBuilder.BuildIndex index;
         }
 
         internal sealed class CleanupResult
@@ -40,36 +40,7 @@ namespace Kura.ActionInstaller
             }
         }
 
-        static bool queued;
         static bool cleaning;
-
-        static ActionGeneratedStorage()
-        {
-            EditorSceneManager.sceneSaved += scene => RequestCleanup();
-            // Also finishes a pending update after reopening the editor.
-            RequestCleanup();
-        }
-
-        internal static void RequestCleanup()
-        {
-            if (queued) return;
-            queued = true;
-            EditorApplication.delayCall += () =>
-            {
-                queued = false;
-                if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling) return;
-                try
-                {
-                    var result = Cleanup();
-                    if (result.deleted.Count > 0) Debug.Log("[动作管理器] " + result);
-                }
-                catch (Exception e)
-                {
-                    // A cleanup failure must never turn a successful installation into a failed one.
-                    Debug.LogWarning("[动作管理器] 旧生成包暂未清理，下次保存场景时重试：" + e.Message);
-                }
-            };
-        }
 
         internal static string InstallationFolder(GameObject installation)
         {
@@ -90,7 +61,8 @@ namespace Kura.ActionInstaller
             return null;
         }
 
-        internal static void Register(string folder, string previous, string prefix)
+        internal static void Register(string folder, string previous, string prefix,
+            ActionInstallerBuilder.BuildIndex index = null, bool incremental = false)
         {
             if (!IsFolderPath(folder, prefix)) throw new InvalidOperationException("生成目录不属于本次动作安装。");
             var older = Read(previous);
@@ -100,7 +72,7 @@ namespace Kura.ActionInstaller
 
             // Adopt orphan output from versions before 1.0.4. Reference checks below also protect
             // other avatars using the same prefix, saved prefabs and input clips from older output.
-            if (previous != null)
+            if (!incremental && previous != null)
                 foreach (var candidate in Folders())
                     if (candidate != folder && IsFolderPath(candidate, prefix) && OwnsAllFiles(candidate))
                         previousGuids.Add(AssetDatabase.AssetPathToGUID(candidate));
@@ -110,6 +82,8 @@ namespace Kura.ActionInstaller
             if (!IsFolderPath(canonical, prefix)) canonical = folder;
             var manifest = new Manifest
             {
+                incremental = incremental,
+                index = index,
                 prefix = prefix,
                 canonicalFolder = canonical,
                 previousGuids = previousGuids.OrderBy(s => s).ToArray(),
@@ -244,7 +218,7 @@ namespace Kura.ActionInstaller
         sealed class ReferenceScan
         {
             // Cache only *where* a reference was found, never the decision to retain/delete.
-            // Re-read these witnesses first on the next Save; changed/deleted witnesses fall
+            // Re-read these witnesses first on the next manual cleanup; changed/deleted witnesses fall
             // back to the full scan. Repeated saves with a shared prefab then stay inexpensive.
             static readonly Dictionary<string, string> WitnessFiles = new Dictionary<string, string>();
             readonly Dictionary<string, string> guidPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -371,6 +345,7 @@ namespace Kura.ActionInstaller
 
         static void ReuseFolder(string path, Manifest data, HashSet<string> candidates)
         {
+            if (data.incremental) return;
             if (!AssetDatabase.IsValidFolder(path) || candidates.Contains(path)) return;
             var destination = data.canonicalFolder;
             if (destination == path || !IsFolderPath(destination, data.prefix) ||
@@ -396,9 +371,17 @@ namespace Kura.ActionInstaller
                 !Directory.Exists(folder) || (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0 ||
                 Directory.GetDirectories(folder).Length != 0) return false;
             var files = Directory.GetFiles(folder).Select(Path.GetFileName).ToArray();
-            if (!files.Contains("动作选择.controller") || !files.Contains("InstallMenu.asset") || !files.Contains("Settings.asset")) return false;
             if (Directory.GetFiles(folder).Any(p => (File.GetAttributes(p) & FileAttributes.ReparsePoint) != 0)) return false;
             var manifest = Read(folder);
+            if (manifest != null && manifest.incremental)
+            {
+                // A delta contains only the replaced controllers and their new clips.
+                // Never accept arbitrary files merely because a manifest lists them.
+                if (!files.Contains("动画.controller") && !files.Contains("动画 1.controller")) return false;
+                if (files.Where(n => !n.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
+                    .Any(n => n != ManifestName && !IsLegacyGeneratedFile(n))) return false;
+            }
+            else if (!files.Contains("动作选择.controller") || !files.Contains("InstallMenu.asset") || !files.Contains("Settings.asset")) return false;
             // Unknown/corrupt metadata never falls back to legacy deletion rules.
             if (files.Contains(ManifestName) && (manifest == null || manifest.files == null)) return false;
             var owned = manifest == null ? null : new HashSet<string>(manifest.files);
@@ -412,8 +395,8 @@ namespace Kura.ActionInstaller
         static bool IsLegacyGeneratedFile(string name)
         {
             return Regex.IsMatch(name, @"^(动作选择|动作临时参数|物件开关|动画( [12])?|Sync_FX)\.controller$", RegexOptions.CultureInvariant) ||
-                Regex.IsMatch(name, @"^(Settings|InstallMenu|Main_\d+|Group\d+_\d+|HeightBody\d+(_\d+)?)\.asset$", RegexOptions.CultureInvariant) ||
-                Regex.IsMatch(name, @"^(Body\d+(_\d+)?|HeightBody\d+(_\d+)?_(Down|Up)|Objects(Reset|\d+(_\d+)?)|Music(Speed|Volume)\d+|Sync(Send|Enabled)\d+)\.anim$", RegexOptions.CultureInvariant) ||
+                Regex.IsMatch(name, @"^(Settings|InstallMenu|Main_\d+|Group\d+_\d+|HeightBody\d+(_\d+)?|HeightOffset(Reverse)?)\.asset$", RegexOptions.CultureInvariant) ||
+                Regex.IsMatch(name, @"^(Body\d+(_\d+)?|HeightBody\d+(_\d+)?_(Down|Up|Single)|HeightOffset(Low|High|Center)|Objects(Reset|\d+(_\d+)?)|Music(Speed|Volume)\d+|Sync(Send|Enabled)\d+)\.anim$", RegexOptions.CultureInvariant) ||
                 name == "TrackingOnly.mask" || name == "同步ID对照表.txt" || name == "未匹配物件.txt";
         }
 

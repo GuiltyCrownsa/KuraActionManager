@@ -10,10 +10,13 @@ namespace Kura.ActionInstaller
     public sealed class ActionInstallerWindow : EditorWindow
     {
         [SerializeField] ActionInstallProfile profile;
+        [SerializeField] ActionInstallProfile pendingPreset;
         [SerializeField] GameObject avatar;
         [SerializeField] Transform heightRoot;
         SerializedObject serialized;
+        ActionInstallProfile boundProfile;
         ReorderableList groups, actions;
+        bool captureReady;
         int selectedGroup;
         int moveTarget;
         Vector2 scroll;
@@ -25,14 +28,32 @@ namespace Kura.ActionInstaller
         [MenuItem("王冠Kura/动作管理器")]
         public static void Open() { GetWindow<ActionInstallerWindow>("动作管理器"); }
 
-        void OnEnable() { titleContent = new GUIContent("动作管理器"); minSize = new Vector2(720, 500); Undo.undoRedoPerformed += Rebuild;
-            if (avatar != null) { var remembered = ActionModelMemory.Recall(avatar); if (remembered != null) profile = remembered; else if (profile != null) ActionModelMemory.Remember(avatar, profile); else profile = ActionModelMemory.GetOrCreate(avatar); }
-            Rebuild(); }
+        void OnEnable()
+        {
+            titleContent = new GUIContent("动作管理器");
+            minSize = new Vector2(720, 500);
+            Undo.undoRedoPerformed += Rebuild;
+            if (profile && profile.isActionPreset)
+            {
+                pendingPreset = profile;
+                profile = ActionModelMemory.Recall(avatar);
+            }
+            if (avatar && !pendingPreset)
+            {
+                var remembered = ActionModelMemory.Recall(avatar);
+                if (remembered) profile = remembered;
+                else if (profile) ActionModelMemory.Remember(avatar, profile);
+                else profile = ActionModelMemory.GetOrCreate(avatar);
+            }
+            Rebuild();
+        }
         void OnDisable() { Undo.undoRedoPerformed -= Rebuild; ActionModelMemory.Remember(avatar, profile); }
 
         void SelectProfile(ActionInstallProfile next)
         {
             if (serialized != null) serialized.ApplyModifiedProperties();
+            if (next && next.isActionPreset) { pendingPreset = next; return; }
+            pendingPreset = null;
             profile = next; selectedGroup = 0;
             ActionModelMemory.Remember(avatar, profile);
             Rebuild();
@@ -42,12 +63,25 @@ namespace Kura.ActionInstaller
             if (serialized != null) serialized.ApplyModifiedProperties();
             ActionModelMemory.Remember(avatar, profile);
             avatar = next; heightRoot = FindHeightRoot(avatar);
-            if (avatar != null) SelectProfile(ActionModelMemory.GetOrCreate(avatar));
+            if (pendingPreset)
+            {
+                profile = ActionModelMemory.Recall(avatar);
+                selectedGroup = 0;
+                Rebuild();
+            }
+            else if (avatar) SelectProfile(ActionModelMemory.GetOrCreate(avatar));
         }
 
         void Rebuild()
         {
-            if (profile == null) { serialized = null; groups = actions = null; return; }
+            if (profile == null) { boundProfile = null; serialized = null; groups = actions = null; return; }
+            if (profile.isActionPreset) { boundProfile = profile; serialized = null; groups = actions = null; return; }
+            if (boundProfile != profile)
+            {
+                boundProfile = profile;
+                try { if (ActionSyncIds.FreezeLegacy(profile)) EditorUtility.SetDirty(profile); }
+                catch (InvalidOperationException e) { message = e.Message; }
+            }
             serialized = new SerializedObject(profile);
             groups = new ReorderableList(serialized, serialized.FindProperty("groups"), true, true, true, true);
             groups.drawHeaderCallback = r => EditorGUI.LabelField(r, "大菜单分组（拖动排序，＋新建）");
@@ -60,7 +94,14 @@ namespace Kura.ActionInstaller
                 EditorGUI.LabelField(new Rect(r.xMax - 135, r.y + 1, 65, r.height), "容量");
                 EditorGUI.PropertyField(new Rect(r.xMax - 90, r.y + 1, 85, r.height), g.FindPropertyRelative("capacity"), GUIContent.none);
                 var sync = g.FindPropertyRelative("allowSync");
-                sync.boolValue = EditorGUI.ToggleLeft(new Rect(r.x, r.y + 23, 150, r.height), "允许此分组动作同步", sync.boolValue);
+                bool next = EditorGUI.ToggleLeft(new Rect(r.x, r.y + 23, 150, r.height), "允许此分组动作同步", sync.boolValue);
+                if (next != sync.boolValue)
+                    EditProfile("切换分组动作同步", () =>
+                    {
+                        var group = profile.groups[i];
+                        if (next) PrepareSyncGroup(group.actions);
+                        group.allowSync = next;
+                    });
                 EditorGUI.LabelField(new Rect(r.x + 160, r.y + 23, r.width - 160, r.height), g.FindPropertyRelative("actions").arraySize + " 个动作", EditorStyles.miniLabel);
             };
             groups.onAddCallback = list =>
@@ -90,6 +131,50 @@ namespace Kura.ActionInstaller
         }
         public void RefreshProfile() { Rebuild(); Repaint(); }
 
+        bool EditProfile(string undoName, Action edit)
+        {
+            serialized.ApplyModifiedProperties();
+            Undo.RecordObject(profile, undoName);
+            try
+            {
+                edit();
+                EditorUtility.SetDirty(profile);
+                message = null;
+                return true;
+            }
+            catch (InvalidOperationException e)
+            {
+                message = e.Message;
+                ShowNotification(new GUIContent(message));
+                GUI.FocusControl(null);
+                return false;
+            }
+            finally { serialized.Update(); Repaint(); }
+        }
+
+        void PrepareSyncGroup(System.Collections.Generic.ICollection<ActionEntry> incoming)
+        {
+            var used = new System.Collections.Generic.HashSet<int>(profile.groups.Where(g => g.allowSync)
+                .SelectMany(g => g.actions).Where(e => e.importedSyncId > 0).Select(e => e.importedSyncId));
+            foreach (var entry in incoming)
+                if (entry.importedSyncId > 0 && !used.Add(entry.importedSyncId))
+                    throw new InvalidOperationException("同步 ID " + entry.importedSyncId + " 已占用，请先修改冲突动作的同步 ID。");
+            var pending = incoming.Where(e => e.importedSyncId == 0).ToArray();
+            if (pending.Length != 0) ActionSyncIds.AssignNew(profile, pending);
+        }
+
+        bool AddActions(ActionEntry[] added, string undoName)
+        {
+            return EditProfile(undoName, () =>
+            {
+                var group = profile.groups[selectedGroup];
+                if (ActionInstallerBuilder.NetworkBits(profile, profile.groups.Sum(g => g.actions.Count) + added.Length) > 256)
+                    throw new InvalidOperationException("增加动作后将超过联网参数预算。");
+                if (group.allowSync) ActionSyncIds.AssignNew(profile, added);
+                group.actions.AddRange(added);
+            });
+        }
+
         void BuildActions()
         {
             if (serialized == null || selectedGroup < 0 || selectedGroup >= serialized.FindProperty("groups").arraySize) { actions = null; return; }
@@ -106,7 +191,7 @@ namespace Kura.ActionInstaller
                 icon.objectReferenceValue = EditorGUI.ObjectField(new Rect(r.x, r.y, 92, 92), icon.objectReferenceValue, typeof(Texture2D), false);
                 var auto = entry.FindPropertyRelative("autoThumbnail");
                 auto.boolValue = EditorGUI.ToggleLeft(new Rect(r.x, r.y + 96, 100, 18), "自动拍摄", auto.boolValue);
-                using (new EditorGUI.DisabledScope(avatar == null || entry.FindPropertyRelative("animation").objectReferenceValue == null))
+                using (new EditorGUI.DisabledScope(!captureReady || entry.FindPropertyRelative("animation").objectReferenceValue == null))
                     if (GUI.Button(new Rect(r.x, r.y + 118, 92, 20), "拍摄缩略图"))
                     {
                         serialized.ApplyModifiedProperties();
@@ -114,20 +199,45 @@ namespace Kura.ActionInstaller
                     }
                 EditorGUI.LabelField(new Rect(x, r.y, 28, 18), (i + 1).ToString());
                 EditorGUI.PropertyField(new Rect(x + 30, r.y, w - 30, 18), entry.FindPropertyRelative("name"), GUIContent.none);
-                EditorGUI.PropertyField(new Rect(x, r.y + 26, w, 18), entry.FindPropertyRelative("animation"), new GUIContent("动作"));
+                float expressionWidth = Mathf.Clamp(w * .38f, 140, 410);
+                float split = x + w - expressionWidth;
+                EditorGUI.LabelField(new Rect(x, r.y + 26, 40, 18), "动作");
+                EditorGUI.PropertyField(new Rect(x + 44, r.y + 26, w - expressionWidth - 54, 18), entry.FindPropertyRelative("animation"), GUIContent.none);
+                EditorGUI.LabelField(new Rect(split, r.y + 26, 78, 18), new GUIContent("表情（可选）", "仅限面部形态键动画。与首段动作等长，跟随速度和循环设置。"));
+                EditorGUI.PropertyField(new Rect(split + 80, r.y + 26, expressionWidth - 80, 18), entry.FindPropertyRelative("expressionAnimation"), GUIContent.none);
                 if (profile.music)
                 {
                     EditorGUI.PropertyField(new Rect(x, r.y + 52, w - 100, 18), entry.FindPropertyRelative("music"), new GUIContent("配乐（可选）"));
                     var loop = entry.FindPropertyRelative("loopMusic");
                     loop.boolValue = EditorGUI.ToggleLeft(new Rect(r.xMax - 95, r.y + 52, 95, 18), "循环", loop.boolValue);
                 }
-                EditorGUI.PropertyField(new Rect(x, r.y + 80, w, 18), entry.FindPropertyRelative("thumbnailTime"), new GUIContent("拍摄时间（秒）"));
-                int syncId = profile.groups.Take(selectedGroup).Sum(g => g.actions.Count) + i + 1;
-                int importedId = entry.FindPropertyRelative("importedSyncId").intValue;
-                if (importedId != 0) syncId = importedId;
-                bool participates = serialized.FindProperty("sync").boolValue && serialized.FindProperty("groups").GetArrayElementAtIndex(selectedGroup).FindPropertyRelative("allowSync").boolValue;
-                EditorGUI.LabelField(new Rect(x, r.y + 108, w, 20), participates && syncId > 0 ? "同步 ID：" + syncId + "   编码：" + Convert.ToString(syncId, 2).PadLeft(8, '0') : "同步 ID：—（不参与同步）", EditorStyles.boldLabel);
-                EditorGUI.PropertyField(new Rect(x, r.y + 140, w, 18), entry.FindPropertyRelative("objectAnimation"), new GUIContent("附加物件开关动画"));
+                bool phased = profile.music && entry.FindPropertyRelative("continuations").arraySize > 0;
+                float timeWidth = phased ? w * .47f : w;
+                EditorGUI.PropertyField(new Rect(x, r.y + 80, timeWidth, 18), entry.FindPropertyRelative("thumbnailTime"), new GUIContent("拍摄时间（秒）"));
+                if (phased)
+                    EditorGUI.PropertyField(new Rect(x + timeWidth + 8, r.y + 80, w - timeWidth - 8, 18), entry.FindPropertyRelative("introMusic"),
+                        new GUIContent("入场音效（可选）", "先播放入场音效，进入第一段后续动画时切到上方配乐。"));
+                int syncId = entry.FindPropertyRelative("importedSyncId").intValue;
+                var idLabel = new GUIContent("同步 ID", "取值 1–" + ActionSyncIds.MaxId + "。-1 表示停用。大于 255 的 ID 需要双方都使用扩容版。");
+                EditorGUI.LabelField(new Rect(x, r.y + 108, 60, 20), idLabel);
+                EditorGUI.BeginChangeCheck();
+                int edited = EditorGUI.DelayedIntField(new Rect(x + 64, r.y + 108, 52, 20), syncId);
+                if (EditorGUI.EndChangeCheck())
+                    EditProfile("修改动作同步 ID", () =>
+                    {
+                        if (!ActionSyncIds.TrySet(profile, profile.groups[selectedGroup].actions[i], edited, out var reason))
+                            throw new InvalidOperationException(reason);
+                    });
+                syncId = entry.FindPropertyRelative("importedSyncId").intValue;
+                bool participates = serialized.FindProperty("sync").boolValue && profile.groups[selectedGroup].allowSync;
+                string wireCode = syncId == 0 ? "未分配" : !participates || syncId < 0 ? "未启用同步" : "编码 " + ActionInstallerBuilder.WireCode(syncId);
+                EditorGUI.LabelField(new Rect(x + 124, r.y + 108, w - 124, 20), wireCode);
+                var prop = entry.FindPropertyRelative("objectAnimation");
+                EditorGUI.PropertyField(new Rect(x, r.y + 140, prop.objectReferenceValue ? w - 108 : w, 18), prop, new GUIContent("附加物件开关动画"));
+                var motion = entry.FindPropertyRelative("playObjectMotion");
+                if (prop.objectReferenceValue)
+                    motion.boolValue = EditorGUI.ToggleLeft(new Rect(r.xMax - 103, r.y + 140, 103, 18), new GUIContent("播放物件变换", "完整播放开关子物件的位置、旋转和缩放曲线，退出后复位。"), motion.boolValue);
+                else motion.boolValue = false;
                 int phases = entry.FindPropertyRelative("continuations").arraySize;
                 if (phases > 0) EditorGUI.LabelField(new Rect(r.x, r.y + 143, 100, 18), "后续动画：" + phases + " 段", EditorStyles.miniLabel);
                 EditorGUI.PropertyField(new Rect(r.x, r.y + 168, r.width * .48f, 18), entry.FindPropertyRelative("baseSpeed"), new GUIContent("首段速度"));
@@ -150,20 +260,112 @@ namespace Kura.ActionInstaller
             };
             actions.onAddCallback = list =>
             {
-                serialized.ApplyModifiedProperties();
-                Undo.RecordObject(profile, "新增动作");
-                profile.groups[selectedGroup].actions.Add(new ActionEntry());
-                EditorUtility.SetDirty(profile);
-                Rebuild();
+                if (AddActions(new[] { new ActionEntry() }, "新增动作")) Rebuild();
             };
+        }
+
+        void ExportPreset()
+        {
+            if (serialized != null) serialized.ApplyModifiedProperties();
+            var path = EditorUtility.SaveFilePanel("导出动作预设", System.IO.Directory.GetCurrentDirectory(),
+                "通用动作预设", "unitypackage");
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                message = ActionPresetPackage.Export(profile, path, true);
+                ShowNotification(new GUIContent("动作预设已导出"));
+            }
+            catch (OperationCanceledException) { message = "已取消导出。"; }
+            catch (Exception ex) { message = "导出失败：" + ex.Message; }
+        }
+
+        void DrawPreset(ActionInstallProfile preset)
+        {
+            EditorGUILayout.Space();
+            var entries = preset.groups.SelectMany(g => g.actions).ToList();
+            EditorGUILayout.LabelField("通用动作预设", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField($"{preset.groups.Count} 个分组 · {entries.Count} 个动作 · {entries.Count(e => e.music || e.introMusic)} 个配乐动作");
+            EditorGUILayout.ObjectField("随包物件", preset.objectPrefab, typeof(GameObject), false);
+            string prefix = ActionPresetPackage.InstallPrefix(preset, avatar);
+            bool replacing = avatar && avatar.transform.Find("KuraActions_" + prefix);
+            EditorGUILayout.HelpBox(replacing
+                ? "将更新所选角色已有的动作安装。会新建角色专用配置，保留原配置和通用预设。"
+                : "选择目标角色后点击应用。会自动生成独立配置、菜单、控制器及缺少的自动缩略图。", MessageType.Info);
+            if (!avatar) EditorGUILayout.HelpBox("请先指定「安装到角色」。", MessageType.Info);
+            using (new EditorGUI.DisabledScope(!avatar || EditorApplication.isPlayingOrWillChangePlaymode ||
+                   EditorApplication.isCompiling || EditorApplication.isUpdating))
+            {
+                if (GUILayout.Button("应用动作预设", GUILayout.Height(36)))
+                {
+                    try
+                    {
+                        var local = ActionPresetPackage.ApplyPreset(preset, avatar, heightRoot, out message);
+                        SelectProfile(local);
+                    }
+                    catch (Exception ex) { message = "预设安装失败：" + ex.Message; }
+                }
+            }
+            if (!string.IsNullOrEmpty(message)) EditorGUILayout.HelpBox(message, MessageType.Info);
+        }
+
+        void SetPreset(ActionInstallProfile selected)
+        {
+            if (selected != pendingPreset)
+            {
+                message = null;
+                if (selected) SelectProfile(selected);
+                else
+                {
+                    pendingPreset = null;
+                    if (!profile && avatar) SelectProfile(ActionModelMemory.GetOrCreate(avatar));
+                }
+            }
         }
 
         void OnGUI()
         {
+            var ev = Event.current;
+            if ((ev.type == EventType.DragUpdated || ev.type == EventType.DragPerform) &&
+                DragAndDrop.objectReferences.Length == 1 &&
+                DragAndDrop.objectReferences[0] is ActionInstallProfile dropped && dropped.isActionPreset)
+            {
+                DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
+                if (ev.type == EventType.DragPerform)
+                {
+                    DragAndDrop.AcceptDrag();
+                    message = null;
+                    SelectProfile(dropped);
+                }
+                ev.Use();
+            }
             EditorGUILayout.LabelField("动作管理器", EditorStyles.boldLabel);
+            if (pendingPreset && !pendingPreset.isActionPreset) pendingPreset = null;
+            var selected = ActionPresetCatalog.Draw(pendingPreset);
+            SetPreset(selected);
             EditorGUILayout.BeginHorizontal();
-            var next = (ActionInstallProfile)EditorGUILayout.ObjectField("配置", profile, typeof(ActionInstallProfile), false);
-            if (next != profile) SelectProfile(next);
+            var shown = pendingPreset ? pendingPreset : profile;
+            var next = (ActionInstallProfile)EditorGUILayout.ObjectField(pendingPreset ? "通用配置" : "配置", shown, typeof(ActionInstallProfile), false);
+            if (next != shown) { message = null; SelectProfile(!next && pendingPreset ? profile : next); }
+            using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode ||
+                EditorApplication.isCompiling || EditorApplication.isUpdating))
+            {
+                using (new EditorGUI.DisabledScope(pendingPreset || !profile || profile.isActionPreset))
+                    if (GUILayout.Button(new GUIContent("导出动作预设", "打包通用配置与源资源，不包含角色、安装产物或插件代码。"), GUILayout.Width(110))) ExportPreset();
+                if (GUILayout.Button("清理旧动作包", GUILayout.Width(110)))
+                {
+                    try
+                    {
+                        message = ActionGeneratedStorage.Cleanup().ToString();
+                        Debug.Log("[动作管理器] " + message);
+                    }
+                    catch (Exception e)
+                    {
+                        message = "清理中断：" + e.Message;
+                        Debug.LogException(e);
+                    }
+                    ShowNotification(new GUIContent(message));
+                }
+            }
             if (GUILayout.Button("新建配置", GUILayout.Width(90)))
             {
                 string path = EditorUtility.SaveFilePanelInProject("保存动作配置", "动作配置", "asset", "选择配置保存位置");
@@ -177,7 +379,9 @@ namespace Kura.ActionInstaller
             EditorGUILayout.EndHorizontal();
             var nextAvatar = (GameObject)EditorGUILayout.ObjectField("安装到角色", avatar, typeof(GameObject), true);
             if (nextAvatar != avatar) SelectAvatar(nextAvatar);
-            EditorGUILayout.LabelField("模型与配置自动关联；新模型自动使用独立的新配置。", EditorStyles.miniLabel);
+            captureReady = ActionThumbnailModel.Draw(avatar);
+            if (pendingPreset) { DrawPreset(pendingPreset); return; }
+            EditorGUILayout.LabelField("导入动作包后可从上方选择预设，也可直接拖入通用动作配置。", EditorStyles.miniLabel);
             if (serialized == null) return;
             serialized.Update();
             EditorGUILayout.Space(5);
@@ -227,6 +431,8 @@ namespace Kura.ActionInstaller
             EditorGUILayout.PropertyField(serialized.FindProperty("music"), new GUIContent("动作配乐"));
             if (serialized.FindProperty("music").boolValue)
                 EditorGUILayout.Slider(serialized.FindProperty("volume"), 0, 1, new GUIContent("音乐音量"));
+            var keepKeys = serialized.FindProperty("keepMuscleKeys");
+            keepKeys.boolValue = !EditorGUILayout.Toggle(new GUIContent("生成时精简动作", "保留原始动画，只对生成副本精简 Humanoid 肌肉曲线。单份动作仅在估算变小时采用。切换此选项后首次应用会重新生成。"), !keepKeys.boolValue);
             EditorGUILayout.PropertyField(serialized.FindProperty("height"), new GUIContent("高度调整"));
             if (serialized.FindProperty("height").boolValue)
             {
@@ -243,7 +449,7 @@ namespace Kura.ActionInstaller
             {
                 EditorGUILayout.PropertyField(serialized.FindProperty("syncPrefix"), new GUIContent("同步前缀"));
                 EditorGUILayout.PropertyField(serialized.FindProperty("legacySyncNames"), new GUIContent("兼容旧同步命名（11–88）"));
-                EditorGUILayout.HelpBox("双方需使用相同前缀和动作顺序。Kurasync 会生成 Kurasync1–Kurasync8；仅允许同步的分组参与发送和接收。", MessageType.None);
+                EditorGUILayout.HelpBox("联动角色应使用相同的同步前缀，并为同一动作设置相同的同步 ID。调整菜单顺序会保留已有 ID。", MessageType.None);
             }
             serialized.ApplyModifiedProperties();
             }
@@ -275,7 +481,7 @@ namespace Kura.ActionInstaller
                 EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
                 GUILayout.Label(profile.groups[selectedGroup].name, EditorStyles.boldLabel);
                 GUILayout.FlexibleSpace();
-                using (new EditorGUI.DisabledScope(avatar == null))
+                using (new EditorGUI.DisabledScope(!captureReady))
                     if (GUILayout.Button("拍摄本组缩略图", EditorStyles.toolbarButton))
                     {
                         serialized.ApplyModifiedProperties();
@@ -291,13 +497,15 @@ namespace Kura.ActionInstaller
                     {
                         if (GUILayout.Button("移动", GUILayout.Width(60)))
                         {
-                            serialized.ApplyModifiedProperties();
-                            Undo.RecordObject(profile, "跨分组移动动作");
-                            var from = profile.groups[selectedGroup].actions;
-                            profile.groups[moveTarget].actions.Add(from[actions.index]);
-                            from.RemoveAt(actions.index);
-                            EditorUtility.SetDirty(profile);
-                            Rebuild();
+                            if (EditProfile("跨分组移动动作", () =>
+                            {
+                                var from = profile.groups[selectedGroup];
+                                var dest = profile.groups[moveTarget];
+                                var moving = from.actions[actions.index];
+                                if (dest.allowSync && !from.allowSync) PrepareSyncGroup(new[] { moving });
+                                dest.actions.Add(moving);
+                                from.actions.RemoveAt(actions.index);
+                            })) Rebuild();
                         }
                     }
                     EditorGUILayout.EndHorizontal();
@@ -314,20 +522,27 @@ namespace Kura.ActionInstaller
             if (page != 0) EditorGUILayout.EndScrollView();
             serialized.ApplyModifiedProperties();
             int count = profile.groups.Sum(g => g.actions.Count);
-            EditorGUILayout.LabelField("共 " + profile.groups.Count + " 个分组 / " + count + " 个动作");
+            int banks = ActionInstallerBuilder.BankCount(count);
+            int capacity = banks * ActionInstallerBuilder.BankSize;
+            EditorGUILayout.LabelField(new GUIContent($"共 {profile.groups.Count} 个分组 · 动作 {count} / {capacity} · 联网 Int × {banks}",
+                "每 255 个动作使用一个联网 Int 和一个本地菜单 Int。超出时自动扩容，已有同步 ID 保持不变。"));
+            if (banks > 1)
+                EditorGUILayout.HelpBox($"扩容增加了 {(banks - 1) * 8} bit，动作管理器共用 {ActionInstallerBuilder.NetworkBits(profile, count)} bit。请确认整套角色联网参数不超过 256 bit。", MessageType.Info);
             string error = ActionInstallerBuilder.Validate(profile, avatar, heightRoot);
             bool updating = avatar != null && avatar.transform.Find("KuraActions_" + profile.parameterPrefix) != null;
             if (error != null) EditorGUILayout.HelpBox(error, MessageType.Warning);
-            else if (updating) EditorGUILayout.HelpBox("按当前配置覆盖更新。生成失败保留旧安装；保存场景后自动清理没有引用的旧生成包，并复用原输出目录。其他角色或预制体仍在使用的资源会保留。覆盖更新不支持撤销，配置和原始动作不会删除。", MessageType.Info);
+            else if (updating) EditorGUILayout.HelpBox("自动比对动作和配乐，未改动的片段会复用。旧安装首次更新需建立索引。分组、同步或物件开关变化时会更新关联结构。手工修改过生成资源时请完整重建。旧包仅在手动清理时检查。", MessageType.Info);
             using (new EditorGUI.DisabledScope(error != null))
+            using (new EditorGUILayout.HorizontalScope())
             {
-                if (GUILayout.Button(updating ? "更新并覆盖现有安装" : "生成并安装到角色", GUILayout.Height(34)))
+                bool apply = GUILayout.Button(updating ? "应用改动（自动增量）" : "生成并安装到角色", GUILayout.Height(34));
+                bool full = updating && GUILayout.Button("强制完整重建", GUILayout.Width(145), GUILayout.Height(34));
+                if (apply || full)
                 {
                     try
                     {
                         ActionThumbnails.Generate(profile, avatar, profile.groups.SelectMany(g => g.actions), true);
-                        ActionInstallerBuilder.Install(profile, avatar, heightRoot);
-                        message = updating ? "更新完成，请保存场景以完成旧生成包清理。仍被其他物件引用的包会保留。" : "安装完成。生成物件已选中；可通过 Unity 撤销移除本次安装。请保存场景。";
+                        ActionInstallerBuilder.Apply(profile, avatar, heightRoot, full, out message);
                     }
                     catch (Exception e) { Debug.LogException(e); message = "安装失败：" + e.Message; }
                 }
@@ -360,12 +575,12 @@ namespace Kura.ActionInstaller
 
         void DrawThumbnailPage()
         {
-            EditorGUILayout.LabelField("透明背景 · 人物自动居中", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("透明背景 · 人物自动居中 · 切换拍摄素体只影响之后拍摄的图标", EditorStyles.boldLabel);
             if (profile.groups.Count == 0) { EditorGUILayout.HelpBox("先在动作编排页建立分组。", MessageType.Info); return; }
             int next = EditorGUILayout.Popup("当前分组", selectedGroup, profile.groups.Select(g => g.name).ToArray());
             if (next != selectedGroup) { selectedGroup = next; groups.index = next; BuildActions(); }
             var items = profile.groups[selectedGroup].actions;
-            using (new EditorGUI.DisabledScope(avatar == null))
+            using (new EditorGUI.DisabledScope(!captureReady))
             {
                 EditorGUILayout.BeginHorizontal();
                 if (GUILayout.Button("拍摄本组", GUILayout.Height(26))) QueueCapture(items.ToArray(), false);
@@ -383,7 +598,7 @@ namespace Kura.ActionInstaller
                 if (item.thumbnail != null) EditorGUI.DrawTextureTransparent(rect, item.thumbnail, ScaleMode.ScaleToFit);
                 else GUI.Box(rect, "暂无缩略图");
                 GUILayout.Label(item.name, EditorStyles.miniLabel, GUILayout.Width(106));
-                using (new EditorGUI.DisabledScope(avatar == null || item.animation == null))
+                using (new EditorGUI.DisabledScope(!captureReady || item.animation == null))
                     if (GUILayout.Button("重拍", GUILayout.Width(106))) QueueCapture(new[] { item }, false, true);
                 EditorGUILayout.EndVertical();
                 if (i % columns == columns - 1 || i == items.Count - 1) { GUILayout.FlexibleSpace(); EditorGUILayout.EndHorizontal(); }
@@ -417,13 +632,13 @@ namespace Kura.ActionInstaller
             if (ev.type == EventType.DragPerform)
             {
                 DragAndDrop.AcceptDrag();
-                serialized.ApplyModifiedProperties();
-                Undo.RecordObject(profile, "批量添加动作");
                 var group = profile.groups[selectedGroup];
-                foreach (var clip in clips) group.actions.Add(new ActionEntry { name = clip.name, animation = clip });
-                EditorUtility.SetDirty(profile);
-                Rebuild();
-                if (avatar != null) QueueCapture(group.actions.ToArray(), true);
+                var added = clips.Select(clip => new ActionEntry { name = clip.name, animation = clip }).ToArray();
+                if (AddActions(added, "批量添加动作"))
+                {
+                    Rebuild();
+                    if (captureReady) QueueCapture(group.actions.ToArray(), true);
+                }
             }
             ev.Use();
         }
@@ -434,7 +649,7 @@ namespace Kura.ActionInstaller
             var currentAvatar = avatar;
             EditorApplication.delayCall += () =>
             {
-                if (this == null || currentProfile == null || currentAvatar == null) return;
+                if (this == null || currentProfile == null) return;
                 try
                 {
                     ActionThumbnails.Generate(currentProfile, currentAvatar, entries, missingOnly, !manual);

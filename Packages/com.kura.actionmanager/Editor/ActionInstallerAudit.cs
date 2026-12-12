@@ -107,10 +107,12 @@ namespace Kura.ActionInstaller
             Check(names.Distinct().Count() == names.Length, "存在重复参数");
             var receivers = root.GetComponentsInChildren<VRCContactReceiver>(true);
             var senders = root.GetComponentsInChildren<VRCContactSender>(true);
-            Check(receivers.Length == (p.sync ? 8 : 0) && senders.Length == (p.sync ? 8 : 0), "Contact 数量不符");
+            var channels = ActionInstallerBuilder.SyncBanks(ActionSyncIds.Resolve(p).Values);
+            int pairs = p.sync ? channels.Length * 8 : 0;
+            Check(receivers.Length == pairs && senders.Length == pairs, "Contact 数量不符");
             for (int i = 1; i <= receivers.Length; i++)
             {
-                string expected = ActionInstallerBuilder.SyncParameter(p, i);
+                string expected = ActionInstallerBuilder.SyncParameter(p, channels[(i - 1) / 8] * 8 + (i - 1) % 8 + 1);
                 Check(receivers[i - 1].parameter == expected, "Receiver 参数未替换");
                 Check(receivers[i - 1].collisionTags.SequenceEqual(new[] { expected }) && senders[i - 1].collisionTags.SequenceEqual(new[] { expected }), "Contact 标签未替换");
             }
@@ -120,8 +122,15 @@ namespace Kura.ActionInstaller
                 var c = m.animator as AnimatorController;
                 Check(c != null, "控制器丢失");
                 var parameters = new HashSet<string>(c.parameters.Select(x => x.name));
-                foreach (var layer in c.layers)
+                var layers = c.layers;
+                foreach (var layer in layers)
                 {
+                    if (layer.syncedLayerIndex >= 0)
+                    {
+                        Check(layer.syncedLayerIndex < layers.Length && layers[layer.syncedLayerIndex].stateMachine != null,
+                            "同步层缺少源状态机");
+                        continue;
+                    }
                     var sm = layer.stateMachine;
                     Check(sm.defaultState != null, "控制器没有默认状态");
                     foreach (var t in sm.anyStateTransitions.Concat(sm.states.SelectMany(s => s.state.transitions)))
@@ -140,7 +149,17 @@ namespace Kura.ActionInstaller
                 Check(plays.Length == (p.music ? 1 : 0), "Play Audio 选装错误");
                 if (!p.music) continue;
                 var play = plays[0];
-                var music = i == 0 ? null : entries[i - 1].music;
+                var entry = i == 0 ? null : entries[i - 1];
+                var music = entry?.music;
+                if (entry != null && entry.introMusic && entry.continuations.Count > 0)
+                {
+                    var next = body.layers[0].stateMachine.states.Single(x => x.state.name == i + " " + entry.name + " / 1").state;
+                    var cue = next.behaviours.OfType<VRCAnimatorPlayAudio>().Single();
+                    Check(!play.Loop && cue.StopOnEnter && !cue.StopOnExit && cue.SourcePath == play.SourcePath &&
+                        cue.PlayOnEnter == (music != null) && cue.Loop == entry.loopMusic &&
+                        cue.Clips.Length == (music == null ? 0 : 1) && (music == null || cue.Clips[0] == music), "分段配乐切换错误");
+                    music = entry.introMusic;
+                }
                 Check(play.StopOnEnter && play.StopOnExit && !play.PlayOnExit && play.PlayOnEnter == (music != null), "Play Audio 播放/停止设置错误");
                 Check(play.Clips.Length == (music == null ? 0 : 1) && (music == null || play.Clips[0] == music), "Play Audio 配乐不符");
                 Check(root.transform.parent.Find(play.SourcePath) == audio[0].transform, "Play Audio 路径不符");

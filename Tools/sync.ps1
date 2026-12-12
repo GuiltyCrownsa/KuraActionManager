@@ -15,6 +15,11 @@ $dst = Join-Path $repo "Packages\$name"
 
 if (-not (Test-Path $src)) { throw "找不到包目录: $src" }
 
+# Local preview models are never part of the public package.
+if (Test-Path -LiteralPath (Join-Path $src 'Editor/Studio/ThumbnailData.asset')) {
+    throw '插件目录含本地拍摄模型。请把个人拍摄数据移至工程的 Assets 目录后再同步。'
+}
+
 # 镜像复制：先删掉旧内容，避免已删除的文件残留
 if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null

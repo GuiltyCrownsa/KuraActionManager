@@ -96,77 +96,121 @@ namespace Kura.ActionInstaller
             preview.lights[1].transform.rotation = Quaternion.Euler(330, 20, 0);
         }
 
-        public static Texture2D Capture(GameObject avatar, AnimationClip clip, float time)
+        // Standalone humanoids can have MA clothing but no avatar descriptor.
+        // Resolve the stored armature path without adding components to the source.
+        static List<(Transform, Transform)> MapClothing(Transform root, ModularAvatarMergeArmature merge)
         {
-            if (avatar == null || clip == null) throw new InvalidOperationException("请先选择角色和动作。");
-            var sourceAnimator = avatar.GetComponent<Animator>();
-            if (sourceAnimator == null || !sourceAnimator.isHuman) throw new InvalidOperationException("缩略图拍摄需要 Humanoid 角色。");
+            var pairs = merge.GetBonesMapping();
+            if (pairs != null) return pairs;
+            string path = merge.mergeTarget?.referencePath;
+            if (string.IsNullOrEmpty(path)) return null;
+            var target = root.Find(path);
+            if (target == null || target == merge.transform) return null;
+            string prefix = merge.prefix ?? "", suffix = merge.suffix ?? "";
+            pairs = new List<(Transform, Transform)>();
+            void Visit(Transform src, Transform dst)
+            {
+                foreach (Transform bone in src)
+                {
+                    string name = bone.name;
+                    if (name.Length <= prefix.Length + suffix.Length || !name.StartsWith(prefix, StringComparison.Ordinal) ||
+                        !name.EndsWith(suffix, StringComparison.Ordinal)) continue;
+                    var match = dst.Find(name.Substring(prefix.Length, name.Length - prefix.Length - suffix.Length));
+                    if (!match) continue;
+                    pairs.Add((match, bone));
+                    Visit(bone, match);
+                }
+            }
+            Visit(merge.transform, target);
+            return pairs;
+        }
+
+        static Animator CopyModel(PreviewRenderUtility preview, GameObject avatar, List<Action> followers)
+        {
+            var map = new Dictionary<Transform, Transform>();
+            var clone = CopyTransforms(avatar.transform, null, map).gameObject;
+            preview.AddSingleGO(clone);
+            // Keep the avatar where it stands so the scene's lights hit it from
+            // the same angles as in the editor view.
+            clone.transform.SetPositionAndRotation(avatar.transform.position, avatar.transform.rotation);
+            clone.transform.localScale = avatar.transform.lossyScale;
+            clone.SetActive(true);
+            foreach (var src in avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                var dst = map[src.transform].gameObject.AddComponent<SkinnedMeshRenderer>();
+                EditorUtility.CopySerialized(src, dst);
+                dst.bones = src.bones.Select(b => b != null && map.ContainsKey(b) ? map[b] : null).ToArray();
+                dst.rootBone = src.rootBone != null && map.ContainsKey(src.rootBone) ? map[src.rootBone] : null;
+                dst.probeAnchor = null;
+                dst.updateWhenOffscreen = true;
+            }
+            foreach (var src in avatar.GetComponentsInChildren<MeshRenderer>(true))
+            {
+                var filter = src.GetComponent<MeshFilter>();
+                if (filter == null) continue;
+                map[src.transform].gameObject.AddComponent<MeshFilter>().sharedMesh = filter.sharedMesh;
+                var dst = map[src.transform].gameObject.AddComponent<MeshRenderer>();
+                EditorUtility.CopySerialized(src, dst);
+                dst.probeAnchor = null;
+            }
+            var animator = clone.AddComponent<Animator>();
+            animator.avatar = avatar.GetComponent<Animator>().avatar;
+            animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            animator.Rebind();
+            foreach (var merge in avatar.GetComponentsInChildren<ModularAvatarMergeArmature>(true))
+            {
+                if (!merge.enabled) continue;
+                var pairs = MapClothing(avatar.transform, merge);
+                if (pairs == null) continue;
+                foreach (var pair in pairs.OrderBy(pair => AnimationUtility.CalculateTransformPath(pair.Item2, avatar.transform).Count(c => c == '/')))
+                {
+                    if (!map.ContainsKey(pair.Item1) || !map.ContainsKey(pair.Item2)) continue;
+                    var baseBone = map[pair.Item1]; var clothingBone = map[pair.Item2];
+                    var inverseBase = baseBone.worldToLocalMatrix;
+                    var originalPosition = clothingBone.position;
+                    var rotationOffset = Quaternion.Inverse(baseBone.rotation) * clothingBone.rotation;
+                    followers.Add(() =>
+                    {
+                        clothingBone.position = baseBone.localToWorldMatrix.MultiplyPoint3x4(inverseBase.MultiplyPoint3x4(originalPosition));
+                        clothingBone.rotation = baseBone.rotation * rotationOffset;
+                    });
+                }
+            }
+            foreach (var proxy in avatar.GetComponentsInChildren<ModularAvatarBoneProxy>(true))
+            {
+                if (!proxy.enabled || proxy.target == null || !map.ContainsKey(proxy.target)) continue;
+                var t = map[proxy.transform];
+                t.SetParent(map[proxy.target], true);
+                if (proxy.attachmentMode == BoneProxyAttachmentMode.AsChildAtRoot || proxy.attachmentMode == BoneProxyAttachmentMode.Unset)
+                { t.localPosition = Vector3.zero; t.localRotation = Quaternion.identity; }
+                else if (proxy.attachmentMode == BoneProxyAttachmentMode.AsChildKeepPosition) t.localRotation = Quaternion.identity;
+                else if (proxy.attachmentMode == BoneProxyAttachmentMode.AsChildKeepRotation) t.localPosition = Vector3.zero;
+            }
+            return animator;
+        }
+
+        public static Texture2D Capture(GameObject avatar, AnimationClip clip, float time) => Render(avatar, clip, time);
+
+        internal static Texture2D Render(Object source, AnimationClip clip, float time)
+        {
+            if (!source || !clip) throw new InvalidOperationException("请先选择角色和动作。");
+            var studio = source as ActionThumbnailModel;
+            var avatar = source as GameObject;
+            bool studioLighting = studio || ActionThumbnailModel.IsOriginal(avatar);
+            if (!studio)
+            {
+                var anim = avatar ? avatar.GetComponent<Animator>() : null;
+                if (!anim || !anim.avatar || !anim.avatar.isValid || !anim.avatar.isHuman)
+                    throw new InvalidOperationException("缩略图拍摄需要 Humanoid 角色。");
+            }
             var preview = new PreviewRenderUtility();
-            GameObject clone = null;
             Texture2D result = null;
             var graph = default(PlayableGraph);
             try
             {
-                var map = new Dictionary<Transform, Transform>();
-                clone = CopyTransforms(avatar.transform, null, map).gameObject;
-                preview.AddSingleGO(clone);
-                // Keep the avatar where it stands so the scene's lights hit it from
-                // the same angles as in the editor view.
-                clone.transform.SetPositionAndRotation(avatar.transform.position, avatar.transform.rotation);
-                clone.transform.localScale = avatar.transform.lossyScale;
-                clone.SetActive(true);
-                foreach (var src in avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true))
-                {
-                    var dst = map[src.transform].gameObject.AddComponent<SkinnedMeshRenderer>();
-                    EditorUtility.CopySerialized(src, dst);
-                    dst.bones = src.bones.Select(b => b != null && map.ContainsKey(b) ? map[b] : null).ToArray();
-                    dst.rootBone = src.rootBone != null && map.ContainsKey(src.rootBone) ? map[src.rootBone] : null;
-                    dst.probeAnchor = null;
-                    dst.updateWhenOffscreen = true;
-                }
-                foreach (var src in avatar.GetComponentsInChildren<MeshRenderer>(true))
-                {
-                    var filter = src.GetComponent<MeshFilter>();
-                    if (filter == null) continue;
-                    map[src.transform].gameObject.AddComponent<MeshFilter>().sharedMesh = filter.sharedMesh;
-                    var dst = map[src.transform].gameObject.AddComponent<MeshRenderer>();
-                    EditorUtility.CopySerialized(src, dst);
-                    dst.probeAnchor = null;
-                }
-                var animator = clone.AddComponent<Animator>();
-                animator.avatar = sourceAnimator.avatar;
-                animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
-                animator.Rebind();
                 var followers = new List<Action>();
-                foreach (var merge in avatar.GetComponentsInChildren<ModularAvatarMergeArmature>(true))
-                {
-                    if (!merge.enabled) continue;
-                    var pairs = merge.GetBonesMapping();
-                    if (pairs == null) continue;
-                    foreach (var pair in pairs.OrderBy(pair => AnimationUtility.CalculateTransformPath(pair.Item2, avatar.transform).Count(c => c == '/')))
-                    {
-                        if (!map.ContainsKey(pair.Item1) || !map.ContainsKey(pair.Item2)) continue;
-                        var baseBone = map[pair.Item1]; var clothingBone = map[pair.Item2];
-                        var inverseBase = baseBone.worldToLocalMatrix;
-                        var originalPosition = clothingBone.position;
-                        var rotationOffset = Quaternion.Inverse(baseBone.rotation) * clothingBone.rotation;
-                        followers.Add(() =>
-                        {
-                            clothingBone.position = baseBone.localToWorldMatrix.MultiplyPoint3x4(inverseBase.MultiplyPoint3x4(originalPosition));
-                            clothingBone.rotation = baseBone.rotation * rotationOffset;
-                        });
-                    }
-                }
-                foreach (var proxy in avatar.GetComponentsInChildren<ModularAvatarBoneProxy>(true))
-                {
-                    if (!proxy.enabled || proxy.target == null || !map.ContainsKey(proxy.target)) continue;
-                    var t = map[proxy.transform];
-                    t.SetParent(map[proxy.target], true);
-                    if (proxy.attachmentMode == BoneProxyAttachmentMode.AsChildAtRoot || proxy.attachmentMode == BoneProxyAttachmentMode.Unset)
-                    { t.localPosition = Vector3.zero; t.localRotation = Quaternion.identity; }
-                    else if (proxy.attachmentMode == BoneProxyAttachmentMode.AsChildKeepPosition) t.localRotation = Quaternion.identity;
-                    else if (proxy.attachmentMode == BoneProxyAttachmentMode.AsChildKeepRotation) t.localPosition = Vector3.zero;
-                }
+                var animator = studio ? studio.CreateIn(preview) : CopyModel(preview, avatar, followers);
+                var clone = animator.gameObject;
                 var arm = animator.GetBoneTransform(HumanBodyBones.LeftUpperArm);
                 var armBefore = arm != null ? arm.localRotation : Quaternion.identity;
                 graph = PlayableGraph.Create("KuraThumbnailPose");
@@ -217,7 +261,17 @@ namespace Kura.ActionInstaller
                 camera.transform.LookAt(bounds.center);
                 camera.nearClipPlane = .01f;
                 camera.farClipPlane = distance * 3;
-                ApplySceneLighting(preview);
+                if (studioLighting)
+                {
+                    // The bundled model must read consistently in dark and bright scenes.
+                    preview.ambientColor = new Color(.72f, .72f, .72f);
+                    preview.lights[0].color = preview.lights[1].color = Color.white;
+                    preview.lights[0].intensity = 1.4f;
+                    preview.lights[0].transform.rotation = Quaternion.Euler(28, 160, 0);
+                    preview.lights[1].intensity = .65f;
+                    preview.lights[1].transform.rotation = Quaternion.Euler(350, 235, 0);
+                }
+                else ApplySceneLighting(preview);
                 const int outputSize = 256;
                 int renderSize = outputSize * 2;
                 preview.BeginPreview(new Rect(0, 0, renderSize, renderSize), GUIStyle.none);
@@ -235,6 +289,16 @@ namespace Kura.ActionInstaller
                 }
                 finally { RenderTexture.active = previous; }
                 var centered = CenterVisiblePixels(result, outputSize);
+                // The dark school uniform needs a lifted midtone in a 256px menu icon.
+                // Work on the temporary preview only, leaving custom models and alphas alone.
+                if (studioLighting && QualitySettings.activeColorSpace == ColorSpace.Linear)
+                {
+                    var pixels = centered.GetPixels();
+                    for (int i = 0; i < pixels.Length; i++)
+                        if (pixels[i].a > 0) pixels[i] = pixels[i].gamma;
+                    centered.SetPixels(pixels);
+                    centered.Apply();
+                }
                 BleedEdges(centered);
                 Object.DestroyImmediate(result);
                 return centered;
@@ -343,7 +407,7 @@ namespace Kura.ActionInstaller
         {
             var selected = entries.Where(e => (!respectAuto || e.autoThumbnail) && e.animation != null && (!missingOnly || e.thumbnail == null)).ToArray();
             if (selected.Length == 0) return;
-            if (avatar == null) throw new InvalidOperationException("请先拖入要拍摄的角色。");
+            var model = ActionThumbnailModel.Resolve(avatar);
             string folder = KuraPaths.Ensure("Thumbnails");
             Undo.RecordObject(profile, "拍摄动作缩略图");
             try
@@ -352,7 +416,7 @@ namespace Kura.ActionInstaller
                 {
                     if (EditorUtility.DisplayCancelableProgressBar("动作管理器 · 拍摄缩略图", selected[i].name, (float)i / selected.Length)) break;
                     var entry = selected[i];
-                    var texture = Capture(avatar, entry.animation, entry.thumbnailTime);
+                    var texture = Render(model, entry.animation, entry.thumbnailTime);
                     string path = folder + "/" + Guid.NewGuid().ToString("N") + ".png";
                     try { File.WriteAllBytes(path, texture.EncodeToPNG()); }
                     finally { Object.DestroyImmediate(texture); }
@@ -368,7 +432,7 @@ namespace Kura.ActionInstaller
                     entry.thumbnail = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
                     EditorUtility.SetDirty(profile);
                 }
-                AssetDatabase.SaveAssets();
+                if (EditorUtility.IsPersistent(profile)) AssetDatabase.SaveAssetIfDirty(profile);
             }
             finally { EditorUtility.ClearProgressBar(); }
         }
